@@ -15,16 +15,11 @@ import time
 from dotenv import load_dotenv
 load_dotenv()
 
-# ---
-# 1. FastAPI 앱, 모델, DB 설정
-# ---
 
 app = FastAPI(title="벡터 검색 추천 API", version="1.0.0")
 
-# DB에 저장된 768차원 벡터와 호환되는 모델로 다시 변경했습니다.
 model = SentenceTransformer('jhgan/ko-sroberta-multitask')
 
-# DB 연결 설정을 환경변수에서 가져옵니다.
 DB_HOST = os.getenv("DB_HOST")
 DB_NAME = os.getenv("DB_NAME") 
 DB_USER = os.getenv("DB_USER")
@@ -35,10 +30,8 @@ KAKAO_API_KEY = os.getenv("KAKAO_API_KEY")
 # DB 연결 URL 생성
 DATABASE_URL = f"postgresql://{DB_USER}:{DB_PASSWORD}@{DB_HOST}:{DB_PORT}/{DB_NAME}"
 
-# DB 연결 풀 관리
 db_pool = None
 
-# 추천 개수를 10개로 고정
 TOP_K_COUNT = 10
 
 async def init_connection(conn):
@@ -81,9 +74,7 @@ async def shutdown_db_pool():
         await db_pool.close()
         print("DB 연결 풀이 정상적으로 종료되었습니다.")
 
-# ---
-# 2. API 요청/응답 모델
-# ---
+
 
 class RecommendRequest(BaseModel):
     query: str
@@ -110,9 +101,6 @@ class RecommendResponse(BaseModel):
     response_message: str
     query_embedding_info: Dict
 
-# ---
-# 3. 헬퍼 함수
-# ---
 
 async def get_coords_from_kakao_api(location_name: str) -> Optional[Dict]:
     """
@@ -294,12 +282,11 @@ def combine_recommendations(search_results: Dict[str, List[Dict]], top_k: int) -
         distance_km = item.get("distance_km")
         
         if distance_km is not None:
-            # 1.5km 이내에 점수를 집중적으로 부여하도록 수정
+            # 1.5km 이내에 점수를 집중적으로 부여
             if distance_km <= 1.5:
-                # 0km에서 1.5km까지 선형적으로 감소하는 점수
+                # 0km에서 1.5km까지  감소하는 점수
                 distance_score = max(0, 1.0 - (distance_km / 1.5))
             else:
-                # 1.5km를 넘어가면 점수가 0이 되도록 설정
                 distance_score = 0.0
                 
             item_data["total_score"] += distance_score * weights['distance']
@@ -333,9 +320,7 @@ def combine_recommendations(search_results: Dict[str, List[Dict]], top_k: int) -
     
     return recommendations
 
-# ---
-# 4. API 엔드포인트
-# ---
+
 
 @app.post("/api/recommend", response_model=RecommendResponse)
 async def get_recommendations(request: RecommendRequest):
@@ -351,45 +336,33 @@ async def get_recommendations(request: RecommendRequest):
         location_query = ""
         is_location_search = False
 
-        # 위치 관련 키워드 목록을 더 상세하게 정의합니다.
         location_keywords = ["근처", "주변", "근방", "근처에", "에서"]
         prepositions = ["에서", "까지", "으로"]
         
-        # 도시/구/동/역 이름 목록을 추가합니다. (예시)
         city_districts = ["서울", "대전", "부산", "대구", "인천", "광주", "울산", "세종", "강남", "종로", "서초", "유성", "둔산동", "역삼동", "을지로", "잠실", "신사", "가로수길", "홍대", "명동", "종로"]
 
-        # 쿼리를 단어 단위로 분리하여 분석
         query_tokens = request.query.split()
         
-        # 쿼리에 위치 관련 키워드가 포함되어 있는지 확인
         is_location_query = any(keyword in request.query for keyword in location_keywords)
         
-        # 명확한 도시/구/동/역 이름이 포함되어 있는지 확인
         is_explicit_location = any(token in city_districts for token in query_tokens)
         
-        # 위치 검색을 시도할지 판단합니다.
         if is_location_query or is_explicit_location:
             is_location_search = True
             location_query_tokens = []
             
-            # 명확한 장소명을 추출합니다.
             for i, token in enumerate(query_tokens):
-                # 도시/구/동/역 이름이 있으면 위치로 간주
                 if token in city_districts:
                     location_query_tokens.append(token)
-                # '맛집'이나 '카페' 등의 일반 명사 전에 위치가 오는 경우
                 elif len(query_tokens) > 1 and i > 0 and query_tokens[i-1] in city_districts:
-                    # 두 번째 토큰이 명사(맛집, 카페)가 아니라면 합쳐서 검색 (예: 대전 유성구)
                     if not re.search(r'(일식집|맛집|카페|식당|병원|근처)', token):
                         location_query_tokens.append(token)
-                # 'XX 근처'와 같은 패턴을 찾습니다.
                 elif token in location_keywords and i > 0:
                     location_query_tokens.append(query_tokens[i-1])
 
             if location_query_tokens:
                 location_query = " ".join(location_query_tokens)
 
-        # 위치 정보가 없으면 정상 응답으로 메시지 반환
         if not is_location_search:
              return RecommendResponse(
                 recommendations=[],
@@ -401,7 +374,6 @@ async def get_recommendations(request: RecommendRequest):
                 }
             )
              
-        # 불필요한 접미사 제거
         location_query = re.sub(r'근처에|근처|근방|주변|맛집|식당|카페', '', location_query).strip()
         print(f"위치 검색을 위해 추출된 키워드: '{location_query}'")
 
@@ -472,4 +444,4 @@ async def health_check():
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    uvicorn.run(app, host="0.0.0.0", port=8001)
