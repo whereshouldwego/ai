@@ -1,45 +1,171 @@
 import os
+import numpy as np
+import asyncpg
+from typing import List, Optional, Dict
+from pydantic import BaseModel
+from sentence_transformers import SentenceTransformer
+from fastapi import FastAPI, HTTPException
+import asyncio
+import httpx
 import re
 import json
 import time
-import asyncio
-from typing import List, Optional, Dict
 
-import asyncpg
-import httpx
-import numpy as np
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Request
-from pydantic import BaseModel
-from sentence_transformers import SentenceTransformer
-
 load_dotenv()
+
+app = FastAPI(title="벡터 검색 추천 API", version="1.0.1")
+
+model = SentenceTransformer('jhgan/ko-sroberta-multitask')
 
 DB_HOST = os.getenv("DB_HOST")
 DB_NAME = os.getenv("DB_NAME")
 DB_USER = os.getenv("DB_USER")
 DB_PASSWORD = os.getenv("DB_PASSWORD")
-DB_PORT = int(os.getenv("DB_PORT", 5432))
+DB_PORT = os.getenv("DB_PORT", 5432)
 KAKAO_API_KEY = os.getenv("KAKAO_API_KEY")
 
 DATABASE_URL = f"postgresql://{DB_USER}:{DB_PASSWORD}@{DB_HOST}:{DB_PORT}/{DB_NAME}"
 
+db_pool = None
+
+query_cache = {}
+CACHE_TTL_SECONDS = 3600
 TOP_K_COUNT = 10
-SEARCH_RADIUS_M = 1500  # 1.5km
 
+# ===== 한글/지명 처리 유틸 =====
+HANGUL_SYLLABLE = r"[가-힣]"
+LOCATION_SUFFIXES = r"(역|동|구|군|시|읍|면|리|로|길|가|대로|광장|터미널|대학|캠퍼스|시장|사거리|IC|항|공항|해변|해수욕장)"
+STOPWORDS_PATTERN = r"(근처에|근처|근방|주변|맛집|식당|카페|술집|병원|에서|으로|까지|추천|추천해줘)"
 
-app = FastAPI(title="벡터 검색 추천 API", version="1.0.0")
-model = SentenceTransformer("jhgan/ko-sroberta-multitask")
-db_pool: Optional[asyncpg.Pool] = None
+def strip_noise(text: str) -> str:
+    # 한글/영문/숫자/공백 외 제거 (자모 ㅇ 같은 낱자도 제거해서 '유성ㅇ온천역' -> '유성온천역'로 정리됨)
+    return re.sub(rf"[^\sA-Za-z0-9{HANGUL_SYLLABLE}]", "", text)
 
+def collapse_hangul_spaces(text: str) -> str:
+    # 한글-공백-한글 사이 공백 제거 → '강 남 역' -> '강남역'
+    return re.sub(rf"(?<={HANGUL_SYLLABLE})\s+(?={HANGUL_SYLLABLE})", "", text)
 
+def normalize_korean(text: str) -> str:
+    t = strip_noise(text)
+    t = collapse_hangul_spaces(t)
+    t = re.sub(r"\s+", " ", t).strip()
+    return t
+
+def generate_location_candidates(text: str) -> List[str]:
+    """
+    띄어쓰기/낱자 오타까지 커버하는 지명 후보 생성.
+    우선순위:
+      3) 조합형: 'X Y역' -> 'XY역'
+      2) 완성형: '...역', '...동' 등 접미사 포함
+      1) 접미사 제거형
+      1) 압축형: 전체 문자열에서 공백 제거 후 '...역' 패턴
+    """
+    t_raw = text
+    t = normalize_korean(t_raw)
+    t = re.sub(STOPWORDS_PATTERN, "", t)
+    t = re.sub(r"\s+", " ", t).strip()
+
+    cands: List[str] = []
+    meta: Dict[str, Dict[str, int]] = {}
+    order = 0
+
+    def add(c: Optional[str], p: int):
+        nonlocal order
+        if not c:
+            return
+        if c not in meta:
+            meta[c] = {"p": p, "i": order}
+            cands.append(c)
+            order += 1
+        else:
+            meta[c]["p"] = max(meta[c]["p"], p)
+
+    tokens = [tok for tok in t.split() if tok]
+
+    # 3) 'X Y역' -> 'XY역'
+    for m in re.finditer(rf"({HANGUL_SYLLABLE}{{1,6}})\s+({HANGUL_SYLLABLE}+{LOCATION_SUFFIXES})", t):
+        left, right = m.group(1), m.group(2)
+        add(left + right, 3)
+
+    # 2) 완성형: '...역', '...동', ...
+    for m in re.finditer(rf"({HANGUL_SYLLABLE}+{LOCATION_SUFFIXES})", t):
+        add(m.group(1), 2)
+
+    # 문장에 'X' 와 'Y역'이 모두 있으면 'XY역' 합성
+    plain_tokens = [tok for tok in tokens if not re.search(LOCATION_SUFFIXES + r"$", tok)]
+    suffix_tokens = [tok for tok in tokens if re.search(LOCATION_SUFFIXES + r"$", tok)]
+    for a in plain_tokens:
+        if len(a) <= 6:
+            for b in suffix_tokens:
+                add(a + b, 3)
+
+    # 1) 접미사 제거형
+    for x in list(cands):
+        stripped = re.sub(LOCATION_SUFFIXES + r"$", "", x)
+        if stripped != x:
+            add(stripped, 1)
+
+    # 1) 압축형 (공백 제거 후 '...역' 추출)
+    compressed = re.sub(r"\s+", "", t)
+    m = re.search(rf"({HANGUL_SYLLABLE}+역)", compressed)
+    if m:
+        add(m.group(1), 1)
+
+    # 추가: 원문에서 공백 제거 후도 한 번 더
+    raw_comp = re.sub(r"\s+", "", strip_noise(t_raw))
+    m2 = re.search(rf"({HANGUL_SYLLABLE}+역)", raw_comp)
+    if m2:
+        add(m2.group(1), 1)
+
+    cands.sort(key=lambda s: (meta[s]["p"], len(s), -meta[s]["i"]), reverse=True)
+    return cands
+
+async def init_connection(conn):
+    await conn.set_type_codec(
+        'vector',
+        encoder=lambda l: f"[{','.join(map(str, l))}]",
+        decoder=lambda s: list(map(float, s[1:-1].split(','))),
+        format='text'
+    )
+    await conn.set_type_codec(
+        'geography',
+        encoder=lambda l: f"POINT({l[1]} {l[0]})",
+        decoder=lambda s: s,
+        format='text'
+    )
+
+@app.on_event("startup")
+async def startup_db_pool():
+    global db_pool
+    if not KAKAO_API_KEY:
+        print("경고: KAKAO_API_KEY 환경 변수가 설정되지 않았습니다. 위치 기반 검색이 제한됩니다.")
+    try:
+        db_pool = await asyncpg.create_pool(
+            DATABASE_URL,
+            min_size=1,
+            max_size=10,
+            init=init_connection
+        )
+        print("DB 연결 풀이 성공적으로 생성되었습니다.")
+    except Exception as e:
+        print(f"DB 연결 실패: {e}")
+        raise HTTPException(status_code=500, detail=f"DB 연결 실패: {e}")
+
+@app.on_event("shutdown")
+async def shutdown_db_pool():
+    if db_pool:
+        await db_pool.close()
+        print("DB 연결 풀이 정상적으로 종료되었습니다.")
+
+# ===== 요청/응답 모델 =====
 class RecommendRequest(BaseModel):
     query: str
 
 class RecommendationItem(BaseModel):
     id: int
     name: str
-    category: Optional[str]
+    category: str
     address: Optional[str]
     road_address: Optional[str]
     x: Optional[float]
@@ -58,46 +184,73 @@ class RecommendResponse(BaseModel):
     response_message: str
     query_embedding_info: Dict
 
-
-async def init_connection(conn: asyncpg.Connection):
-    """pgvector text codec 등록 (vector 타입을 text로 주고받음)"""
-    await conn.set_type_codec(
-        "vector",
-        encoder=lambda l: f"[{','.join(map(str, l))}]",
-        decoder=lambda s: list(map(float, s[1:-1].split(","))) if s else [],
-        format="text",
-    )
- 
-    try:
-        await conn.set_type_codec(
-            "geography",
-            encoder=lambda l: f"POINT({l[1]} {l[0]})",
-            decoder=lambda s: s,
-            format="text",
-        )
-    except Exception:
-        pass  
-
-@app.on_event("startup")
-async def startup_db_pool():
-    global db_pool
+# ===== 카카오 지오코딩 (멀티 후보 + 유사분석) =====
+async def get_coords_from_kakao_api_multi(candidates: List[str], prefer_terms: List[str]) -> Optional[Dict]:
+    """
+    후보들을 순서대로 시도. Kakao analyze_type=similar 로 띄어쓰기/오타 보정.
+    prefer_terms(예: ['유성','온천','강남'])가 이름/주소에 더 많이 매칭되는 문서를 우선 선택.
+    """
     if not KAKAO_API_KEY:
-        print("⚠️  KAKAO_API_KEY 미설정: 지오코딩이 제한됩니다.")
+        print("카카오 API 키가 없어 위치 검색을 건너뜁니다.")
+        return None
+
+    api_url = "https://dapi.kakao.com/v2/local/search/keyword.json"
+    headers = {"Authorization": f"KakaoAK {KAKAO_API_KEY}"}
+
+    async with httpx.AsyncClient(timeout=5.0) as client:
+        for q in candidates:
+            # 공백압축/완전압축 변형도 함께 시도
+            variants = []
+            comp1 = collapse_hangul_spaces(q)
+            comp2 = re.sub(r"\s+", "", q)
+            for v in [q, comp1, comp2]:
+                if v and v not in variants:
+                    variants.append(v)
+
+            for v in variants:
+                try:
+                    # analyze_type=similar 가 핵심!
+                    params = {"query": v, "analyze_type": "similar", "page": 1, "size": 5}
+                    resp = await client.get(api_url, params=params, headers=headers)
+                    if resp.status_code != 200:
+                        continue
+                    data = resp.json()
+                    docs = data.get("documents", []) or []
+                    if not docs:
+                        continue
+
+                    # prefer_terms 스코어링: place_name/road_address/address_name 에서 등장횟수 가산
+                    def score(doc):
+                        txt = " ".join([
+                            doc.get("place_name", "") or "",
+                            doc.get("road_address_name", "") or "",
+                            doc.get("address_name", "") or ""
+                        ])
+                        s = 0
+                        for t in prefer_terms:
+                            if t and t in txt:
+                                s += 1
+                        # '역' 포함 우대
+                        if '역' in doc.get("place_name", ""):
+                            s += 1
+                        return s
+
+                    best = max(docs, key=score)
+                    lat = float(best["y"])
+                    lon = float(best["x"])
+                    print(f"카카오 API: '{v}' -> '{best.get('place_name')}' ({lat},{lon})  score={score(best)}")
+                    return {"lat": lat, "lon": lon}
+                except Exception:
+                    continue
+
+    return None
+
+def get_user_message_embedding(message: str) -> List[float]:
     try:
-        db_pool = await asyncpg.create_pool(
-            DATABASE_URL, min_size=1, max_size=10, init=init_connection
-        )
-        print("✅ DB 연결 풀 생성 완료")
+        embedding = model.encode(message, convert_to_tensor=False)
+        return embedding.tolist()
     except Exception as e:
-        print(f"❌ DB 연결 실패: {e}")
-        raise HTTPException(status_code=500, detail=f"DB 연결 실패: {e}")
-
-@app.on_event("shutdown")
-async def shutdown_db_pool():
-    if db_pool:
-        await db_pool.close()
-        print("🛑 DB 연결 풀 종료")
-
+        raise HTTPException(status_code=500, detail=f"임베딩 생성 실패: {str(e)}")
 
 def parse_json_list(json_string: Optional[str]) -> List[str]:
     if not json_string:
@@ -107,232 +260,119 @@ def parse_json_list(json_string: Optional[str]) -> List[str]:
     except (json.JSONDecodeError, TypeError):
         return []
 
-def get_user_message_embedding(message: str) -> List[float]:
-    try:
-        embedding = model.encode(message, convert_to_tensor=False)
-        return embedding.tolist()
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"임베딩 생성 실패: {str(e)}")
-
-
-LOCATION_SUFFIXES = r"(역|동|구|군|시|읍|면|리|로|길|가|대로|광장|터미널|대학|캠퍼스|시장|사거리|IC|항|공항|해변|해수욕장)"
-STOPWORDS_PATTERN = r"(근처에|근처|근방|주변|맛집|식당|카페|술집|추천해줘|추천|어디|좀|으로|로|에서)"
-
-def normalize_for_location(text: str) -> str:
-    t = re.sub(STOPWORDS_PATTERN, "", text)
-    t = re.sub(r"\s+", " ", t).strip()
-    # "신촌 역" → "신촌역" (접미사 앞 공백 제거)
-    t = re.sub(rf"([가-힣A-Za-z0-9])\s+(?={LOCATION_SUFFIXES})", r"\1", t)
-    return t
-
-def extract_location_query(text: str) -> Optional[str]:
-    """
-    예: '신촌역', '신촌 역', '서초구', '유성구', '잠실동' 등 폭넓게 매칭
-    1) 접미사 포함 패턴 우선
-    2) 행정구역/동 단위
-    3) 마지막 폴백: 짧은 토큰
-    """
-    t = normalize_for_location(text)
-
-    m = re.search(rf"([가-힣A-Za-z0-9]+{LOCATION_SUFFIXES})", t)
-    if m:
-        return m.group(1)
-
-    m2 = re.search(r"([가-힣A-Za-z0-9]+(구|군|시|동|읍|면|리))", t)
-    if m2:
-        return m2.group(1)
-
-    toks = [tok for tok in t.split() if 1 < len(tok) <= 6]
-    return toks[0] if toks else None
-
-async def get_coords_from_kakao_api(location_name: str) -> Optional[Dict]:
-    if not KAKAO_API_KEY:
-        print("ℹ️  KAKAO_API_KEY 없음 → 지오코딩 건너뜀")
-        return None
-
-    api_url = "https://dapi.kakao.com/v2/local/search/keyword.json"
-    headers = {"Authorization": f"KakaoAK {KAKAO_API_KEY}"}
-
-    # 지명 그대로 + 역/동 키워드 제거 
-    candidates = [location_name]
-    # "신촌"처럼 접미사 없는 보조 시도
-    stripped = re.sub(LOCATION_SUFFIXES + "$", "", location_name)
-    if stripped and stripped not in candidates:
-        candidates.append(stripped)
-
-    try:
-        async with httpx.AsyncClient(timeout=5.0) as client:
-            for q in candidates:
-                params = {"query": q}
-                resp = await client.get(api_url, params=params, headers=headers)
-                resp.raise_for_status()
-                data = resp.json()
-                if data and data.get("documents"):
-                    loc = data["documents"][0]
-                    print(f"📍 Kakao: '{q}' → lat={loc['y']}, lon={loc['x']}")
-                    return {"lat": float(loc["y"]), "lon": float(loc["x"])}
-    except httpx.HTTPStatusError as e:
-        print(f"❌ Kakao API HTTP 오류: {e.response.status_code}")
-    except httpx.RequestError as e:
-        print(f"❌ Kakao API 요청 오류: {e}")
-    except Exception as e:
-        print(f"❌ Kakao API 예외: {e}")
-
-    print(f"⚠️ Kakao: '{location_name}' 좌표 실패")
-    return None
-
 def get_weighted_embedding_columns(query: str) -> List[str]:
     query = query.lower()
-    menu_keywords = [
-        "고기", "삼겹살", "소고기", "돼지고기", "파스타", "스테이크", "피자",
-        "스시", "초밥", "덮밥", "라멘", "라면", "냉면", "칼국수", "커피",
-        "케이크", "샌드위치", "샐러드", "중식", "한식", "양식", "일식",
-        "중식집", "한식집", "양식집", "일식집", "고깃집"
-    ]
-    category_keywords = ["식당", "맛집", "카페", "술집", "병원"]
+    menu_keywords = ['고기', '삼겹살', '소고기', '돼지고기', '파스타', '스테이크', '피자', '스시', '초밥', '덮밥', '냉면', '칼국수', '커피', '케이크', '샌드위치', '샐러드', '중식', '한식', '양식', '일식', '중식집', '한식집', '양식집', '일식집', '고깃집']
+    category_keywords = ['식당', '맛집', '카페', '술집', '병원']
+    default_order = ['embedding_menu', 'embedding_category', 'embedding_mood', 'embedding_feature', 'embedding_purpose']
 
-    default_order = [
-        "embedding_menu",
-        "embedding_category",
-        "embedding_mood",
-        "embedding_feature",
-        "embedding_purpose",
-    ]
-
-    matched = []
-    if any(k in query for k in menu_keywords):
-        matched.append("embedding_menu")
-    if any(k in query for k in category_keywords):
-        matched.append("embedding_category")
-
-
-    for col in reversed(matched):
+    matched_columns = []
+    for keyword in menu_keywords:
+        if keyword in query:
+            matched_columns.append('embedding_menu')
+            break
+    for keyword in category_keywords:
+        if keyword in query:
+            matched_columns.append('embedding_category')
+            break
+    for col in reversed(matched_columns):
         if col in default_order:
             default_order.remove(col)
             default_order.insert(0, col)
-
     return default_order
 
 async def search_similar_items(
+    conn,
     user_embedding: List[float],
     top_k: int,
     latitude: Optional[float] = None,
     longitude: Optional[float] = None,
-    embedding_columns: List[str] = [],
+    embedding_columns: List[str] = []
 ) -> Dict[str, List[Dict]]:
-    
-    # pgvector + PostGIS (ST_DWithin/Distance) 기반 검색.
- 
-    if not db_pool:
-        raise HTTPException(status_code=500, detail="DB 연결이 준비되지 않았습니다.")
-
-    results: Dict[str, List[Dict]] = {}
-
+    results = {}
     try:
         async with db_pool.acquire() as conn:
             for column in embedding_columns:
-                select_clause = (
-                    "SELECT id, name, category_detail, x, y, address, road_address, "
-                    "menu, mood, feature, purpose, 1 - (" + column + " <=> $1) AS similarity_score"
-                )
-                from_clause = " FROM places "
-                params = [user_embedding]
-
+                select_clause = f"""
+                    SELECT id, name, category_detail, x, y, address, road_address, menu, mood, feature, purpose,
+                           1 - ({column} <=> $1) as similarity_score
+                """
+                from_clause = "FROM places"
                 if latitude is not None and longitude is not None:
                     select_clause += ", ST_Distance(geo, ST_SetSRID(ST_MakePoint($2, $3), 4326)) / 1000 AS distance_km"
-                    where_clause = " WHERE geo IS NOT NULL AND ST_DWithin(geo, ST_SetSRID(ST_MakePoint($2, $3), 4326), $4) AND " + column + " IS NOT NULL "
-                    order_by_clause = f" ORDER BY {column} <=> $1, distance_km "
-                    limit_clause = " LIMIT $5 "
-                    query = select_clause + from_clause + where_clause + order_by_clause + limit_clause
-                    params += [longitude, latitude, SEARCH_RADIUS_M, top_k]
+                    where_clause = "WHERE geo IS NOT NULL AND ST_DWithin(geo, ST_SetSRID(ST_MakePoint($2, $3), 4326), 3000)"
+                    order_by_clause = f"ORDER BY {column} <=> $1, distance_km"
+                    limit_clause = "LIMIT $4"
+                    query = f"{select_clause} {from_clause} {where_clause} {order_by_clause} {limit_clause}"
+                    rows = await conn.fetch(query, user_embedding, longitude, latitude, top_k)
                 else:
-                    where_clause = f" WHERE {column} IS NOT NULL "
-                    order_by_clause = f" ORDER BY {column} <=> $1 "
-                    limit_clause = " LIMIT $2 "
-                    query = select_clause + from_clause + where_clause + order_by_clause + limit_clause
-                    params += [top_k]
+                    where_clause = f"WHERE {column} IS NOT NULL"
+                    order_by_clause = f"ORDER BY {column} <=> $1"
+                    limit_clause = "LIMIT $2"
+                    query = f"{select_clause} {from_clause} {where_clause} {order_by_clause} {limit_clause}"
+                    rows = await conn.fetch(query, user_embedding, top_k)
 
-                rows = await conn.fetch(query, *params)
-
-                # 안전하게 dict로 변환해서 .get 사용
-                items: List[Dict] = []
-                for row in rows:
-                    r = dict(row)
-                    items.append(
-                        {
-                            "id": r["id"],
-                            "name": r["name"],
-                            "category": r.get("category_detail"),
-                            "x": r.get("x"),
-                            "y": r.get("y"),
-                            "address": r.get("address"),
-                            "road_address": r.get("road_address"),
-                            "menu": parse_json_list(r.get("menu")),
-                            "mood": parse_json_list(r.get("mood")),
-                            "feature": parse_json_list(r.get("feature")),
-                            "purpose": parse_json_list(r.get("purpose")),
-                            "similarity_score": float(r["similarity_score"]),
-                            "distance_km": float(r["distance_km"]) if r.get("distance_km") is not None else None,
-                        }
-                    )
-
-                results[column] = items
-
-        return results
-
+                results[column] = [
+                    {
+                        "id": row["id"],
+                        "name": row["name"],
+                        "category": row["category_detail"],
+                        "x": row["x"],
+                        "y": row["y"],
+                        "address": row.get("address"),
+                        "road_address": row.get("road_address"),
+                        "menu": parse_json_list(row.get("menu")),
+                        "mood": parse_json_list(row.get("mood")),
+                        "feature": parse_json_list(row.get("feature")),
+                        "purpose": parse_json_list(row.get("purpose")),
+                        "similarity_score": float(row["similarity_score"]),
+                        "distance_km": float(row.get("distance_km")) if row.get("distance_km") is not None else None
+                    }
+                    for row in rows
+                ]
+            return results
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"벡터 검색 실패: {str(e)}")
 
 def combine_recommendations(search_results: Dict[str, List[Dict]], top_k: int) -> List[RecommendationItem]:
-  
     weights = {
-        "embedding_menu": 0.35,
-        "embedding_category": 0.25,
-        "embedding_mood": 0.15,
-        "embedding_feature": 0.10,
-        "embedding_purpose": 0.05,
-        "distance": 0.10,
+        'embedding_menu': 0.35,
+        'embedding_category': 0.25,
+        'embedding_mood': 0.15,
+        'embedding_feature': 0.10,
+        'embedding_purpose': 0.05,
+        'distance': 0.10
     }
-
-    item_scores: Dict[int, Dict] = {}
-
+    item_scores = {}
     for column, items in search_results.items():
-        col_weight = weights.get(column, 0.2)
+        weight = weights.get(column, 0.2)
         for item in items:
             item_id = item["id"]
-            score_component = item["similarity_score"] * col_weight
-
+            score = item["similarity_score"] * weight
             if item_id not in item_scores:
-                item_scores[item_id] = {
-                    "item": item,
-                    "total_score": 0.0,
-                    "match_count": 0,
-                }
-
-            item_scores[item_id]["total_score"] += score_component
+                item_scores[item_id] = {"item": item, "total_score": 0.0, "match_count": 0}
+            item_scores[item_id]["total_score"] += score
             item_scores[item_id]["match_count"] += 1
 
-    # 거리 보정
     for item_data in item_scores.values():
         item = item_data["item"]
         distance_km = item.get("distance_km")
         if distance_km is not None:
-            if distance_km <= SEARCH_RADIUS_M / 1000.0:
-                distance_score = max(0.0, 1.0 - (distance_km / (SEARCH_RADIUS_M / 1000.0)))
+            if distance_km <= 1.0:
+                distance_score = 1.0
             else:
-                distance_score = 0.0
-            item_data["total_score"] += distance_score * weights["distance"]
+                distance_score = max(0, 1.0 - ((distance_km - 1.0) / 2.0))
+            item_data["total_score"] += distance_score * weights['distance']
 
-    # 정렬
     sorted_items = sorted(item_scores.values(), key=lambda x: x["total_score"], reverse=True)
-    recommendations: List[RecommendationItem] = []
+    recommendations = []
     for item_data in sorted_items[:top_k]:
         it = item_data["item"]
         recommendations.append(
             RecommendationItem(
                 id=it["id"],
                 name=it["name"],
-                category=it.get("category"),
+                category=it["category"],
                 address=it.get("address"),
                 road_address=it.get("road_address"),
                 x=it.get("x"),
@@ -341,82 +381,70 @@ def combine_recommendations(search_results: Dict[str, List[Dict]], top_k: int) -
                 mood=it.get("mood"),
                 feature=it.get("feature"),
                 purpose=it.get("purpose"),
-                similarity_score=float(it["similarity_score"]),
-                final_score=round(float(item_data["total_score"]), 4),
-                match_count=int(item_data["match_count"]),
-                distance_km=it.get("distance_km"),
+                similarity_score=it["similarity_score"],
+                final_score=round(item_data["total_score"], 4),
+                match_count=item_data["match_count"],
+                distance_km=it.get("distance_km")
             )
         )
     return recommendations
 
-
+# ===== 라우트 =====
 @app.post("/api/recommend", response_model=RecommendResponse)
-async def get_recommendations(payload: RecommendRequest, req: Request):
-    try:
-        raw = (await req.body()).decode("utf-8")
-        print(f"📨 Raw body: {raw}")
-    except Exception:
-        print("📨 Raw body bytes (decode 실패)")
-
-    print(f"🔎 Query: '{payload.query}'")
-
+async def get_recommendations(request: RecommendRequest):
     if not db_pool:
         raise HTTPException(status_code=500, detail="DB 연결이 준비되지 않았습니다.")
-
     try:
-        # 1) 지명 추출 → 좌표
-        lat = lon = None
-        loc_hint = extract_location_query(payload.query)
-        print(f"[loc_hint] {loc_hint}")
+        lat = None
+        lon = None
 
-        if loc_hint:
-            loc = await get_coords_from_kakao_api(loc_hint)
-            if loc:
-                lat, lon = loc["lat"], loc["lon"]
-                print(f"[geocode] {loc_hint} → lat={lat}, lon={lon}")
+        # 지명 후보 만들고 (강 남 역, 유성 온천역 등 모두 커버)
+        loc_candidates = generate_location_candidates(request.query)
+        print(f"[loc_candidates] {loc_candidates}")
+
+        # 원문에서 선호 토큰 추출 (지오코딩 결과 랭킹에 사용)
+        prefer_terms = [tok for tok in re.findall(rf"{HANGUL_SYLLABLE}+", strip_noise(request.query)) if len(tok) >= 2]
+
+        # 후보들로 Kakao 지오코딩 (띄어쓰기/오타 보정: analyze_type=similar)
+        if loc_candidates:
+            geo = await get_coords_from_kakao_api_multi(loc_candidates, prefer_terms)
+            if geo:
+                lat, lon = geo["lat"], geo["lon"]
+                print(f"[geocode] {lat}, {lon}")
             else:
-                print("[geocode] 좌표 획득 실패 → 위치 필터 없이 진행")
+                print("[geocode] 실패 → 위치 필터 없이 진행")
 
-        # 2) 임베딩 & 컬럼 가중
-        user_embedding = await asyncio.to_thread(get_user_message_embedding, payload.query)
-        weighted_columns = get_weighted_embedding_columns(payload.query)
+        user_embedding = await asyncio.to_thread(get_user_message_embedding, request.query)
+        weighted_columns = get_weighted_embedding_columns(request.query)
 
-        # 3) 검색
         search_results = await search_similar_items(
-            user_embedding=user_embedding,
-            top_k=TOP_K_COUNT,
+            db_pool,
+            user_embedding,
+            TOP_K_COUNT,
             latitude=lat,
             longitude=lon,
-            embedding_columns=weighted_columns,
+            embedding_columns=weighted_columns
         )
 
-        # 4) 추천 조합
         recommendations = combine_recommendations(search_results, TOP_K_COUNT)
 
-        # 5) 응답 메시지
         if recommendations:
             if lat is not None and lon is not None:
-                msg = f"‘{payload.query}’ 근처(반경 {SEARCH_RADIUS_M/1000:.1f}km)에서 {len(recommendations)}곳을 추천했어요."
+                response_message = f"'{request.query}' 근처에서 {len(recommendations)}개를 추천했습니다."
             else:
-                msg = (
-                    f"정확한 위치가 없어 전국 기준으로 {len(recommendations)}곳을 추천했어요. "
-                    f"‘신촌역 일식집’처럼 위치를 함께 적어주면 더 정확해집니다."
-                )
+                response_message = f"정확한 위치를 파악하지 못해 전국 기준으로 {len(recommendations)}개를 추천했습니다. (예: '신촌역 일식집')처럼 위치와 함께 검색하면 더 정확해요."
         else:
-            msg = "죄송합니다. 적합한 추천을 찾지 못했습니다."
+            response_message = "죄송합니다. 적합한 추천을 찾지 못했습니다."
 
         return RecommendResponse(
             recommendations=recommendations,
-            response_message=msg,
+            response_message=response_message,
             query_embedding_info={
-                "query": payload.query,
+                "query": request.query,
                 "embedding_dimension": len(user_embedding),
-                "search_columns": list(search_results.keys()),
-            },
+                "search_columns": list(search_results.keys())
+            }
         )
-
-    except HTTPException:
-        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"예기치 않은 오류 발생: {str(e)}")
 
@@ -435,8 +463,8 @@ async def health_check():
         return {
             "status": "healthy",
             "model": "jhgan/ko-sroberta-multitask",
-            "embedding_dim": int(len(test_embedding)),
-            "database": "connected",
+            "embedding_dim": len(test_embedding),
+            "database": "connected"
         }
     except Exception as e:
         return {"status": "unhealthy", "error": str(e)}
