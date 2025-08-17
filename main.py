@@ -10,6 +10,7 @@ import httpx
 import re
 import json
 from datetime import datetime
+import urllib.parse
 
 # 환경변수 로드
 from dotenv import load_dotenv
@@ -91,7 +92,6 @@ class RecommendRequest(BaseModel):
     query: str
 
 # 추천 아이템의 상세 정보를 위한 Pydantic 모델
-# 데이터베이스에서 리스트 형태로 반환되는 필드들을 Optional[List[str]]로 변경했습니다.
 class RecommendationItem(BaseModel):
     id: int
     name: str
@@ -228,7 +228,6 @@ async def search_similar_items(
                         "category": row["category_detail"],
                         "address": row.get("address"),
                         "road_address": row.get("road_address"),
-                        # 수정된 부분: JSON 문자열을 파이썬 리스트로 변환
                         "menu": parse_json_list(row.get("menu")),
                         "mood": parse_json_list(row.get("mood")),
                         "feature": parse_json_list(row.get("feature")),
@@ -333,69 +332,117 @@ def combine_recommendations(search_results: Dict[str, List[Dict]], top_k: int) -
     return places
 
 
+# 새로운 LLM 응답 생성 함수
+async def get_llm_response(query: str):
+    """
+    사용자 쿼리를 기반으로 Gemini API를 호출하여 일반 답변을 생성합니다.
+    """
+    
+    prompt = f"사용자의 질문에 대해 자연스럽고 친절하게 답변해주세요. 사용자의 질문은 다음과 같습니다: \"{query}\""
+    
+    # Gemini API 호출을 위한 설정
+    chatHistory = []
+    chatHistory.append({"role": "user", "parts": [{"text": prompt}]})
+    payload = {"contents": chatHistory}
+    apiKey = ""
+    apiUrl = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-05-20:generateContent?key={apiKey}"
+    
+    try:
+        async with httpx.AsyncClient() as client:
+            response = await client.post(apiUrl.format(apiKey=apiKey), json=payload, timeout=60)
+            response.raise_for_status()
+            result = response.json()
+            
+            # 응답에서 텍스트 추출
+            if result.get("candidates") and result["candidates"][0].get("content") and result["candidates"][0]["content"].get("parts"):
+                return result["candidates"][0]["content"]["parts"][0]["text"]
+            else:
+                return "답변을 생성하는 데 실패했습니다. 다시 시도해주세요."
+    except httpx.HTTPStatusError as e:
+        print(f"LLM API HTTP 오류: {e.response.status_code}, {e.response.text}")
+        return "죄송합니다. 서버 문제로 답변을 제공할 수 없습니다."
+    except Exception as e:
+        print(f"LLM API 호출 중 예외 발생: {e}")
+        return "죄송합니다. 예상치 못한 오류로 답변을 제공할 수 없습니다."
+
+
+# ---
+# 4. API 엔드포인트
+# ---
+
 @app.post("/api/recommend", response_model=RecommendResponse)
 async def get_recommendations(request: RecommendRequest):
     """
     사용자 메시지에서 지역을 인식하고 벡터 검색으로 추천 리스트 반환
     """
-    if not db_pool:
-        raise HTTPException(status_code=500, detail="DB 연결이 준비되지 않았습니다.")
+    if "추천해줘" in request.query:
+        # '추천해줘' 문구가 포함된 경우, 기존 추천 시스템 로직 실행
+        if not db_pool:
+            raise HTTPException(status_code=500, detail="DB 연결이 준비되지 않았습니다.")
 
-    try:
-        lat = None
-        lon = None
-        
-        # Geocoding API를 사용하여 위치 정보를 가져옵니다.
-        query_tokens = request.query.split()
-        location_query=""
-        if len(query_tokens) >=2 and query_tokens[0] in ["대전", "서울", "부산", "대구", "인천", "광주", "울산", "세종", "경기", "강원", "충북", "충남", "전북", "전남", "경북", "경남", "제주"]:
-            # 두 번째 단어가 일반 명사가 아니면 합쳐서 검색
-            if not re.search(r'(일식집|맛집|카페|식당|병원|근처)', query_tokens[1]):
-                location_query=f"{query_tokens[0]} {query_tokens[1]}"
+        try:
+            lat = None
+            lon = None
+            
+            # Geocoding API를 사용하여 위치 정보를 가져옵니다.
+            query_tokens = request.query.split()
+            location_query=""
+            if len(query_tokens) >=2 and query_tokens[0] in ["대전", "서울", "부산", "대구", "인천", "광주", "울산", "세종", "경기", "강원", "충북", "충남", "전북", "전남", "경북", "경남", "제주"]:
+                if not re.search(r'(일식집|맛집|카페|식당|병원|근처)', query_tokens[1]):
+                    location_query=f"{query_tokens[0]} {query_tokens[1]}"
+                else:
+                    location_query=query_tokens[0]
+            elif query_tokens:
+                location_query = query_tokens[0]
+
+            location_query = re.sub(r'근처에|근처|근방|주변', '', location_query).strip()
+            if location_query:
+                location_data = await get_coords_from_kakao_api(location_query)
+
+                if location_data:
+                    lat = location_data["lat"]
+                    lon = location_data["lon"]
+
+            user_embedding = await asyncio.to_thread(get_user_message_embedding, request.query)
+            
+            async with db_pool.acquire() as conn:
+                search_results = await search_similar_items(
+                    conn, 
+                    user_embedding, 
+                    TOP_K, 
+                    latitude=lat, 
+                    longitude=lon
+                )
+            
+            recommendations = combine_recommendations(search_results, TOP_K)
+            
+            if recommendations:
+                response_message = f"'{request.query}' 요청에 맞는 {len(recommendations)}개의 추천을 찾았습니다!"
             else:
-                location_query=query_tokens[0]
-        elif query_tokens:
-            location_query = query_tokens[0]
-
-        location_query = re.sub(r'근처에|근처|근방|주변', '', location_query).strip()
-        if location_query:
-            location_data = await get_coords_from_kakao_api(location_query)
-
-            if location_data:
-                lat = location_data["lat"]
-                lon = location_data["lon"]
-
-        # 2. 사용자 메시지 임베딩 (비동기 처리 적용)
-        # model.encode()는 CPU 연산이므로, asyncio.to_thread로 감싸서 메인 스레드 블로킹 방지
-        user_embedding = await asyncio.to_thread(get_user_message_embedding, request.query)
-        
-        # 3. DB 연결 풀에서 연결 가져오기
-        async with db_pool.acquire() as conn:
-            # 4. 벡터 검색 수행 (지역 정보가 있으면 함께 전달)
-            search_results = await search_similar_items(
-                conn, 
-                user_embedding, 
-                TOP_K, 
-                latitude=lat, 
-                longitude=lon
+                response_message = "죄송합니다. 적합한 추천을 찾지 못했습니다."
+            
+            return RecommendResponse(
+                places=recommendations,
+                content=response_message
             )
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=f"예기치 않은 오류 발생: {str(e)}")
+
+    else:
+        # '추천해줘' 문구가 없는 경우, LLM으로 답변 생성
+        llm_answer = await get_llm_response(request.query)
         
-        # 5. 결과 종합해서 최종 추천 리스트 생성
-        recommendations = combine_recommendations(search_results, TOP_K)
-        
-        # 6. 응답 메시지 생성
-        if recommendations:
-            response_message = f"'{request.query}' 요청에 맞는 {len(recommendations)}개의 추천을 찾았습니다!"
-        else:
-            response_message = "죄송합니다. 적합한 추천을 찾지 못했습니다."
-        
-        # 수정된 부분: response_message를 content 필드에 할당하여 반환합니다.
-        return RecommendResponse(
-            places=recommendations,
-            content=response_message
+        # 추천 안내 문구 추가
+        recommendation_guide = (
+            "만약 추천을 원하신다면 가시고자 하는 동네와 원하시는 식당 카테고리(예: 한식 중식 일식 양식 등)와 분위기, 목적 등을 말씀하신 뒤 끝에 '추천해줘'라는 문구를 덧붙이시면 됩니다."
         )
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"예기치 않은 오류 발생: {str(e)}")
+        
+        final_content = f"{llm_answer}\n\n{recommendation_guide}"
+        
+        return RecommendResponse(
+            places=[],
+            content=final_content
+        )
 
 
 if __name__ == "__main__":
