@@ -15,6 +15,18 @@ from dotenv import load_dotenv
 load_dotenv()
 
 app = FastAPI(title="벡터 검색 추천 API", version="1.0.1")
+origins = [
+    "https://whereshouldwego.kr",
+    "https://localhost:5173",
+]
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=origins, # 위에서 정의한 origins 리스트를 사용
+    allow_credentials=True,
+    allow_methods=["*"], # 모든 HTTP 메소드 허용 (GET, POST 등)
+    allow_headers=["*"], # 모든 HTTP 헤더 허용
+)
 
 model = SentenceTransformer('jhgan/ko-sroberta-multitask')
 
@@ -39,11 +51,11 @@ LOCATION_SUFFIXES = r"(역|동|구|군|시|읍|면|리|로|길|가|대로|광장
 STOPWORDS_PATTERN = r"(근처에|근처|근방|주변|맛집|식당|카페|술집|병원|에서|으로|까지|추천|추천해줘)"
 
 def strip_noise(text: str) -> str:
-    # 한글/영문/숫자/공백 외 제거 (자모 ㅇ 같은 낱자도 제거해서 '유성ㅇ온천역' -> '유성온천역'로 정리됨)
+    # 한글/영문/숫자/공백 외 제거 
     return re.sub(rf"[^\sA-Za-z0-9{HANGUL_SYLLABLE}]", "", text)
 
 def collapse_hangul_spaces(text: str) -> str:
-    # 한글-공백-한글 사이 공백 제거 → '강 남 역' -> '강남역'
+    # 한글-공백-한글 사이 공백 제거
     return re.sub(rf"(?<={HANGUL_SYLLABLE})\s+(?={HANGUL_SYLLABLE})", "", text)
 
 def normalize_korean(text: str) -> str:
@@ -53,14 +65,7 @@ def normalize_korean(text: str) -> str:
     return t
 
 def generate_location_candidates(text: str) -> List[str]:
-    """
-    띄어쓰기/낱자 오타까지 커버하는 지명 후보 생성.
-    우선순위:
-      3) 조합형: 'X Y역' -> 'XY역'
-      2) 완성형: '...역', '...동' 등 접미사 포함
-      1) 접미사 제거형
-      1) 압축형: 전체 문자열에서 공백 제거 후 '...역' 패턴
-    """
+
     t_raw = text
     t = normalize_korean(t_raw)
     t = re.sub(STOPWORDS_PATTERN, "", t)
@@ -186,10 +191,7 @@ class RecommendResponse(BaseModel):
 
 # ===== 카카오 지오코딩 (멀티 후보 + 유사분석) =====
 async def get_coords_from_kakao_api_multi(candidates: List[str], prefer_terms: List[str]) -> Optional[Dict]:
-    """
-    후보들을 순서대로 시도. Kakao analyze_type=similar 로 띄어쓰기/오타 보정.
-    prefer_terms(예: ['유성','온천','강남'])가 이름/주소에 더 많이 매칭되는 문서를 우선 선택.
-    """
+ 
     if not KAKAO_API_KEY:
         print("카카오 API 키가 없어 위치 검색을 건너뜁니다.")
         return None
@@ -199,7 +201,6 @@ async def get_coords_from_kakao_api_multi(candidates: List[str], prefer_terms: L
 
     async with httpx.AsyncClient(timeout=5.0) as client:
         for q in candidates:
-            # 공백압축/완전압축 변형도 함께 시도
             variants = []
             comp1 = collapse_hangul_spaces(q)
             comp2 = re.sub(r"\s+", "", q)
@@ -209,7 +210,6 @@ async def get_coords_from_kakao_api_multi(candidates: List[str], prefer_terms: L
 
             for v in variants:
                 try:
-                    # analyze_type=similar 가 핵심!
                     params = {"query": v, "analyze_type": "similar", "page": 1, "size": 5}
                     resp = await client.get(api_url, params=params, headers=headers)
                     if resp.status_code != 200:
@@ -219,7 +219,6 @@ async def get_coords_from_kakao_api_multi(candidates: List[str], prefer_terms: L
                     if not docs:
                         continue
 
-                    # prefer_terms 스코어링: place_name/road_address/address_name 에서 등장횟수 가산
                     def score(doc):
                         txt = " ".join([
                             doc.get("place_name", "") or "",
@@ -230,7 +229,6 @@ async def get_coords_from_kakao_api_multi(candidates: List[str], prefer_terms: L
                         for t in prefer_terms:
                             if t and t in txt:
                                 s += 1
-                        # '역' 포함 우대
                         if '역' in doc.get("place_name", ""):
                             s += 1
                         return s
