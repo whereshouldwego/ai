@@ -5,6 +5,7 @@ from typing import List, Optional, Dict
 from pydantic import BaseModel
 from sentence_transformers import SentenceTransformer
 from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware  # CORS 미들웨어 import 추가
 import asyncio
 import httpx
 import re
@@ -20,12 +21,13 @@ origins = [
     "https://localhost:5173",
 ]
 
+# CORS 미들웨어를 app에 추가하여 활성화합니다.
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=origins, # 위에서 정의한 origins 리스트를 사용
+    allow_origins=origins,
     allow_credentials=True,
-    allow_methods=["*"], # 모든 HTTP 메소드 허용 (GET, POST 등)
-    allow_headers=["*"], # 모든 HTTP 헤더 허용
+    allow_methods=["*"],
+    allow_headers=["*"],
 )
 
 model = SentenceTransformer('jhgan/ko-sroberta-multitask')
@@ -41,6 +43,7 @@ DATABASE_URL = f"postgresql://{DB_USER}:{DB_PASSWORD}@{DB_HOST}:{DB_PORT}/{DB_NA
 
 db_pool = None
 
+# 캐싱을 위한 딕셔너리와 TTL(초)을 정의합니다.
 query_cache = {}
 CACHE_TTL_SECONDS = 3600
 TOP_K_COUNT = 10
@@ -161,7 +164,7 @@ async def startup_db_pool():
 async def shutdown_db_pool():
     if db_pool:
         await db_pool.close()
-        print("DB 연결 풀이 정상적으로 종료되었습니다.")
+    print("DB 연결 풀이 정상적으로 종료되었습니다.")
 
 # ===== 요청/응답 모델 =====
 class RecommendRequest(BaseModel):
@@ -191,7 +194,6 @@ class RecommendResponse(BaseModel):
 
 # ===== 카카오 지오코딩 (멀티 후보 + 유사분석) =====
 async def get_coords_from_kakao_api_multi(candidates: List[str], prefer_terms: List[str]) -> Optional[Dict]:
- 
     if not KAKAO_API_KEY:
         print("카카오 API 키가 없어 위치 검색을 건너뜁니다.")
         return None
@@ -279,8 +281,10 @@ def get_weighted_embedding_columns(query: str) -> List[str]:
             default_order.insert(0, col)
     return default_order
 
+# 함수 시그니처를 변경하여 db_pool을 인자로 받도록 수정하고,
+# 연결 획득을 루프 밖으로 이동시켰습니다.
 async def search_similar_items(
-    conn,
+    db_pool,
     user_embedding: List[float],
     top_k: int,
     latitude: Optional[float] = None,
@@ -289,7 +293,7 @@ async def search_similar_items(
 ) -> Dict[str, List[Dict]]:
     results = {}
     try:
-        async with db_pool.acquire() as conn:
+        async with db_pool.acquire() as conn: # 루프에 상관 없이 단 한 번만 연결을 획득합니다.
             for column in embedding_columns:
                 select_clause = f"""
                     SELECT id, name, category_detail, x, y, address, road_address, menu, mood, feature, purpose,
@@ -392,6 +396,14 @@ def combine_recommendations(search_results: Dict[str, List[Dict]], top_k: int) -
 async def get_recommendations(request: RecommendRequest):
     if not db_pool:
         raise HTTPException(status_code=500, detail="DB 연결이 준비되지 않았습니다.")
+
+    # 1. 쿼리 캐시에서 결과를 확인하고, 유효하면 바로 반환합니다.
+    cache_key = request.query
+    cached_result = query_cache.get(cache_key)
+    if cached_result and cached_result["timestamp"] + CACHE_TTL_SECONDS > time.time():
+        print(f"'{cache_key}'에 대한 캐시된 결과를 반환합니다.")
+        return RecommendResponse(**cached_result["data"])
+    
     try:
         lat = None
         lon = None
@@ -434,7 +446,7 @@ async def get_recommendations(request: RecommendRequest):
         else:
             response_message = "죄송합니다. 적합한 추천을 찾지 못했습니다."
 
-        return RecommendResponse(
+        response_data = RecommendResponse(
             recommendations=recommendations,
             response_message=response_message,
             query_embedding_info={
@@ -443,6 +455,15 @@ async def get_recommendations(request: RecommendRequest):
                 "search_columns": list(search_results.keys())
             }
         )
+        
+        # 2. 새로운 결과를 캐시에 저장합니다.
+        query_cache[cache_key] = {
+            "data": response_data.dict(),
+            "timestamp": time.time()
+        }
+        
+        return response_data
+        
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"예기치 않은 오류 발생: {str(e)}")
 
