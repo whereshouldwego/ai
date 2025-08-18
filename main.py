@@ -18,7 +18,7 @@ load_dotenv()
 app = FastAPI(title="벡터 검색 추천 API", version="1.0.1")
 origins = [
     "https://whereshouldwego.kr",
-    "https://localhost:5173",
+    "http://localhost:5173",
 ]
 
 # CORS 미들웨어를 app에 추가하여 활성화합니다.
